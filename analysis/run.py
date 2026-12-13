@@ -1,5 +1,3 @@
-"""K12. Run from repository root with python analysis/run.py."""
-
 import csv
 import hashlib
 import json
@@ -17,7 +15,7 @@ import matplotlib.pyplot as plt
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "analysis/results"
 CACHE = ROOT / "analysis/cache"
-URL = "https://huggingface.co/datasets/tatsu-lab/alpaca_eval/resolve/main/alpaca_eval_annotations_"
+URL = "https://huggingface.co/datasets/tatsu-lab/alpaca_eval/resolve/2edc6fad8be6b14ea7230aabfd08188da6b8b814/alpaca_eval_annotations_"
 HASH = {
     "claude": "386139e0a5104d8b79c758e0c544353c95bfde452c1d07d30f3b2d2629c3d73a",
     "alpaca_eval_gpt4": "e73710ff283d5b8f42fe176db791c8a4f4c6eea9641ccbc6117667110848538c",
@@ -40,18 +38,22 @@ def key(row):
 
 def source(name):
     path = CACHE / (name + ".json")
-    if not path.exists():
-        urllib.request.urlretrieve(URL + path.name, path)
-    data = path.read_bytes()
+    CACHE.mkdir(exist_ok=True)
+    if path.exists():
+        data = path.read_bytes()
+    else:
+        with urllib.request.urlopen(URL + path.name, timeout=60) as response:
+            data = response.read()
     if hashlib.sha256(data).hexdigest() != HASH[name]:
         raise ValueError(f"Unexpected checksum: {path}")
+    if not path.exists():
+        path.write_bytes(data)
     rows = json.loads(data)
     if len(set(map(key, rows))) != len(rows):
         raise ValueError("Duplicate pair")
     return rows
 
 
-# Same rule and priority as get_slice_jsonl.ipynb.
 def categorize(instruction: str) -> str:
     t = instruction.lower()
     if any(
@@ -140,7 +142,6 @@ def prepare():
 
 
 def scores(m):
-    """Rows are flattened 3x3 contingency tables."""
     p = m.reshape(-1, 3, 3) / m.sum(axis=1)[:, None, None]
     agree = p.trace(axis1=1, axis2=2)
     expected = (p.sum(1) * p.sum(2)).sum(1)
@@ -150,6 +151,8 @@ def scores(m):
 
 
 def compare(rows, left, right, scope):
+    if not rows:
+        raise ValueError(f"Empty comparison: {scope}")
     groups = defaultdict(lambda: np.zeros(9, dtype=int))
     for r in rows:
         groups[r["instruction"]][3 * LABEL.index(r[left]) + LABEL.index(r[right])] += 1
@@ -210,9 +213,21 @@ def probes(rows, scope):
     return result
 
 
-def audit(rows):
+def check_predictions(data, predictions, field):
+    seen = set()
+    for r in predictions:
+        item = r["id"]
+        if item in seen or item not in data or data[item][field] != r["verdict"]:
+            raise ValueError(f"{field}: invalid prediction for {item}")
+        seen.add(item)
+    if seen != data.keys():
+        raise ValueError(
+            f"{field}: missing predictions for {sorted(data.keys() - seen)}"
+        )
+
+
+def audit(rows, folder=ROOT / "audit"):
     by_key = {key(r): r for r in rows}
-    folder = ROOT / "audit"
 
     def lines(name):
         return [
@@ -225,16 +240,20 @@ def audit(rows):
         with (folder / name).open(encoding="utf-8-sig") as f:
             return list(csv.DictReader(f))
 
-    data = {
-        r["id"]: dict(by_key[key(r)], group=r["group"], votes={})
-        for r in lines("slice.jsonl")
-    }
-    for r in read("baseline_predictions.csv"):
-        assert data[r["id"]]["length"] == r["verdict"]
-    for r in lines("scorer.jsonl"):
-        assert (
-            data[r["id"]][{"gpt4": "GPT4", "claude": "Claude"}[r["scorer"]]]
-            == r["verdict"]
+    data = {}
+    for r in lines("slice.jsonl"):
+        item = r["id"]
+        pair = by_key[key(r)]
+        if item in data or pair["category"] != r["category"]:
+            raise ValueError(f"Invalid slice entry: {item}")
+        data[item] = dict(pair, group=r["group"], votes={})
+    check_predictions(data, read("baseline_predictions.csv"), "length")
+    scorers = lines("scorer.jsonl")
+    if {r["scorer"] for r in scorers} != {"gpt4", "claude"}:
+        raise ValueError("Expected gpt4 and claude")
+    for judge in ("GPT4", "Claude"):
+        check_predictions(
+            data, (r for r in scorers if r["scorer"] == judge.lower()), judge
         )
     annotations = read("annotations.csv")
     order_stats = []
@@ -248,16 +267,21 @@ def audit(rows):
                 **{label: sum(r["label"] == label for r in subset) for label in LABEL},
             )
         )
-    write("human_order", order_stats)
     for r in annotations:
         votes = data[r["id"]]["votes"]
-        if r["annotator"] in votes or r["label"] not in LABEL:
+        if (
+            r["annotator"] in votes
+            or r["label"] not in LABEL
+            or r["order"] not in {"A-first", "B-first"}
+        ):
             raise ValueError(r["id"])
         votes[r["annotator"]] = r["label"]
     core = [r for r in data.values() if r["group"] == "core"]
     pairs, majority = [], []
     for r in core:
         votes = r["votes"]
+        if set(votes) != {"A1", "A2", "A3", "A4"}:
+            raise ValueError(f"Incomplete core votes for pair {r['id']}")
         for x, y in combinations(sorted(votes), 2):
             pairs.append(
                 {
@@ -267,20 +291,21 @@ def audit(rows):
                 }
             )
         label, count = Counter(votes.values()).most_common(1)[0]
-        if len(votes) >= 2 and count > len(votes) / 2:
+        if count >= 3:
             majority.append(dict(r, majority=label))
-    print("core, majority, human pairs:", len(core), len(majority), len(pairs))
+
     metrics = [compare(pairs, "human1", "human2", "core_pooled")]
-    for x, y in combinations(sorted({a for r in core for a in r["votes"]}), 2):
-        shared = [dict(r, **r["votes"]) for r in core if {x, y} <= r["votes"].keys()]
-        if shared:
-            metrics.append(compare(shared, x, y, "core"))
+    for field in ("kappa", "kappa_low", "kappa_high", "kappa_valid"):
+        metrics[0][field] = None
+    shared = [dict(r, **r["votes"]) for r in core]
+    for x, y in combinations(sorted(core[0]["votes"]), 2):
+        metrics.append(compare(shared, x, y, "core"))
     if majority:
         metrics.extend(
             compare(majority, judge, "majority", "core_majority")
             for judge in ["GPT4", "Claude", "length"]
         )
-    return list(data.values()), metrics
+    return list(data.values()), metrics, order_stats
 
 
 def charts(categories, generators, rows):
@@ -320,7 +345,7 @@ def charts(categories, generators, rows):
         b.text(hi + 0.7, i, f"{mid:.1f}%", va="center")
     b.set_yticks([])
     b.set_xlim(0, 45)
-    b.set_title("Расхождения судей, % · 95% ДИ", loc="left", pad=16)
+    b.set_title("Расхождения судей, % (95% ДИ)", loc="left", pad=16)
     for ax in (a, b):
         ax.set_ylim(len(y) - 0.5, -0.5)
         ax.grid(axis="x", alpha=0.2)
@@ -363,20 +388,25 @@ def charts(categories, generators, rows):
 
     fig, (a, b) = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
     for field, c in [("A", blue), ("B", teal)]:
-        a.hist(
-            [r["len_" + field] for r in rows],
-            bins=np.geomspace(
-                1, max(max(r["len_A"], r["len_B"]) for r in rows) + 1, 42
-            ),
-            histtype="step",
-            lw=2,
+        lengths = sorted(r["len_" + field] for r in rows)
+        a.step(
+            lengths,
+            100 * np.arange(1, len(rows) + 1) / len(rows),
+            where="post",
             color=c,
+            lw=2,
             label=field,
         )
-    a.set_xscale("log")
-    a.set_xlabel("Символы, логарифмическая шкала")
-    a.set_title("Длина ответов в парах", loc="left")
-    a.legend(frameon=False)
+    a.set_xscale("symlog", linthresh=100)
+    a.set_xticks(
+        [0, 100, 300, 1000, 3000, 10000],
+        ["0", "100", "300", "1 000", "3 000", "10 000"],
+    )
+    a.set_xlabel("Длина в символах")
+    a.set_ylabel("Доля ответов, %")
+    a.set_title("Ответы не длиннее указанного значения", loc="left")
+    a.grid(alpha=0.18)
+    a.legend(frameon=False, loc="lower right")
     x = 0
     for label, c in [("A", blue), ("B", teal), ("TIE", "#576579")]:
         v = np.array(
@@ -401,7 +431,8 @@ def main():
     OUT.mkdir(exist_ok=True)
     rows = prepare()
     unique = [r for r in rows if not r["identical"]]
-    sample, human = audit(rows)
+    sample, human, orders = audit(rows)
+    write("human_order", orders)
     categories, metrics, stats = [], [], []
     for name, group in [("all", rows), ("distinct", unique), ("audit", sample)]:
         for left, right in combinations(["GPT4", "Claude", "length"], 2):
