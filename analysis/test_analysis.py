@@ -2,6 +2,7 @@ import csv
 import unittest
 
 import numpy as np
+from increment import JUDGES, key, load
 from run import ROOT, audit, check_predictions, compare, prepare, probes, scores
 
 
@@ -62,6 +63,14 @@ class TestAnalysis(unittest.TestCase):
         self.assertEqual(
             [(r["first"], r["n"]) for r in self.orders], [(17, 46), (25, 66)]
         )
+
+    def test_increment_source(self):
+        source = {key(r): r for r in self.rows}
+        audit_keys = {key(r) for r in self.sample}
+        for row in load():
+            self.assertNotIn(key(row), audit_keys)
+            for field in (*JUDGES, "category"):
+                self.assertEqual(row[field], source[key(row)][field], row["id"])
 
     def test_full_metrics(self):
         result = compare(self.rows, "GPT4", "Claude", "all")
