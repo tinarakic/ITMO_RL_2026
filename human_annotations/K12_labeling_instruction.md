@@ -60,3 +60,4 @@
 
 Пример: если порядок показа `B-first`, то сначала вы видите `output_2` (`B`), затем `output_1` (`A`). Если вам больше нравится первый показанный ответ, и это `output_2`, записывайте `B`, а не `A`.
 
+[Ссылка на Excel файл с разметкой.](https://docs.google.com/spreadsheets/d/1_qlGJmQkex3mp5uLNzsFpYDh_izyyY_L/edit?usp=drive_link&ouid=115847573856364859826&rtpof=true&sd=true)
